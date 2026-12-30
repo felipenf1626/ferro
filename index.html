@@ -1230,16 +1230,58 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   });
 
   /* =================== AUDIO =================== */
-  // Somente bipes curtos (sem síntese de voz). A voz (speechSynthesis) pede
-  // "foco de áudio" ao celular, e é isso que faz o YouTube abaixar o volume.
-  // Aqui o contexto de áudio é suspenso logo após cada bipe, para o celular
-  // devolver o volume normal ao vídeo entre um alerta e outro.
+  // Os bipes tocam como um arquivo de áudio curto (<audio>, menos de 5 s).
+  // Para áudios curtos o Android/Chrome pede foco "transitório": o YouTube ou
+  // o Spotify ABAIXAM o volume enquanto o bipe toca e voltam ao normal logo
+  // depois, sem pausar. Se o celular recusar, cai no Web Audio (sem abaixar).
   var audioCtx = null;
   var suspendHandle = null;
   try{
-    // iOS 16.4+: trata o som do app como "ambiente", mixando com outros apps.
-    if(navigator.audioSession) navigator.audioSession.type = 'ambient';
+    // iOS 16.4+: som "transitório" também abaixa os outros apps no iPhone.
+    if(navigator.audioSession) navigator.audioSession.type = 'transient';
   }catch(e){}
+
+  // Gera o bipe como WAV na memória. Começa com um trecho de silêncio para dar
+  // tempo de a música abaixar antes do bipe soar.
+  var LEAD_IN_MS = 300, TAIL_MS = 150, RATE = 22050;
+  function patternToWavUrl(pattern){
+    var totalMs = LEAD_IN_MS + TAIL_MS + pattern.reduce(function(a,n){ return a + n.d + (n.gap||0); }, 0);
+    var len = Math.ceil(totalMs/1000*RATE);
+    var data = new Float32Array(len);
+    var pos = Math.floor(LEAD_IN_MS/1000*RATE);
+    pattern.forEach(function(n){
+      var nlen = Math.floor(n.d/1000*RATE), att = Math.floor(0.02*RATE);
+      for(var i=0;i<nlen && pos+i<len;i++){
+        var ph = (i*n.f/RATE) % 1;
+        var tri = 4*Math.abs(ph-0.5)-1;                 // onda triangular
+        var env = i<att ? i/att : Math.pow(0.0003, (i-att)/Math.max(1,nlen-att)); // ataque + queda
+        data[pos+i] = tri*env*0.6;
+      }
+      pos += nlen + Math.floor((n.gap||0)/1000*RATE);
+    });
+    var buf = new ArrayBuffer(44 + len*2), v = new DataView(buf);
+    function str(o,t){ for(var i=0;i<t.length;i++) v.setUint8(o+i, t.charCodeAt(i)); }
+    str(0,'RIFF'); v.setUint32(4, 36+len*2, true); str(8,'WAVE'); str(12,'fmt ');
+    v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+    v.setUint32(24,RATE,true); v.setUint32(28,RATE*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+    str(36,'data'); v.setUint32(40,len*2,true);
+    for(var j=0;j<len;j++){ var x=Math.max(-1,Math.min(1,data[j])); v.setInt16(44+j*2, x*32767, true); }
+    return URL.createObjectURL(new Blob([buf], {type:'audio/wav'}));
+  }
+  var beepEls = {};
+  function beepEl(pattern){
+    var key = JSON.stringify(pattern);
+    if(!beepEls[key]){
+      try{
+        var el = new Audio(patternToWavUrl(pattern));
+        el.preload = 'auto';
+        beepEls[key] = el;
+      }catch(e){ beepEls[key] = null; }
+    }
+    return beepEls[key];
+  }
+  var PATTERN_SERIES = [{f:800,d:150,gap:110},{f:800,d:150}];
+  var PATTERN_REST = [{f:500,d:300}];
 
   function getCtx(){
     if(!audioCtx){
@@ -1249,6 +1291,16 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   }
   // Chamado no toque em "Iniciar" para liberar o áudio do navegador (sem som).
   function primeAudio(){
+    [PATTERN_SERIES, PATTERN_REST].forEach(function(pt){
+      var el = beepEl(pt);
+      if(!el) return;
+      try{
+        el.muted = true;
+        var pr = el.play();
+        var done = function(){ el.pause(); el.currentTime = 0; el.muted = false; };
+        if(pr && pr.then) pr.then(done).catch(function(){ el.muted = false; }); else done();
+      }catch(e){}
+    });
     var ctx = getCtx();
     if(!ctx) return;
     try{
@@ -1277,6 +1329,19 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   }
   // pattern: lista de {f: frequência, d: duração em ms, gap: pausa depois em ms}
   function playPattern(pattern){
+    var el = beepEl(pattern);
+    if(el){
+      try{
+        el.muted = false;
+        el.currentTime = 0;
+        var pr = el.play();
+        if(pr && pr.catch) pr.catch(function(){ playPatternWebAudio(pattern); });
+        return;
+      }catch(e){}
+    }
+    playPatternWebAudio(pattern);
+  }
+  function playPatternWebAudio(pattern){
     var ctx = getCtx();
     if(!ctx) return;
     clearTimeout(suspendHandle);
@@ -1353,13 +1418,14 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   var VOICE_KEY = 'ferro_voice_v1';
   var voiceOn = true;
   try{ if(localStorage.getItem(VOICE_KEY) === '0') voiceOn = false; }catch(e){}
-  function speak(text){
+  function speak(text, onStart){
     if(!voiceOn || !('speechSynthesis' in window)) return;
     try{
       window.speechSynthesis.cancel();
       var u = new SpeechSynthesisUtterance(text);
       u.lang = 'pt-BR';
       u.rate = 1;
+      if(onStart) u.onstart = onStart;
       window.speechSynthesis.speak(u);
     }catch(e){}
   }
@@ -1382,17 +1448,30 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
     showToast(voiceOn ? 'Voz ligada' : 'Voz desligada');
   });
 
-  // Alertas: início de série/etapa = 2 bipes agudos; início do descanso = 1 bipe grave.
-  // Preparação fica sem bipe. Todo início de fase mostra o aviso na tela.
+  // Alertas: voz quando ligada; senão, início de série/etapa = 2 bipes agudos e
+  // início do descanso = 1 bipe grave. Todo início de fase mostra o aviso na tela.
+  // Com a voz ligada, só a voz avisa: ela já abaixa o YouTube/Spotify enquanto
+  // fala. Os bipes ficam para quando a voz está desligada (ou o celular não tem voz).
+  function voiceAvailable(){ return voiceOn && ('speechSynthesis' in window); }
   function alertPhase(phase){
     showBanner(phase);
-    if(phase.type==='series' || phase.type==='incline'){
-      playPattern([{f:800,d:150,gap:110},{f:800,d:150}]);
-    } else if(phase.type==='rest'){
-      playPattern([{f:500,d:300}]);
-    }
     var t = phaseSpeech(phase);
-    if(t && voiceOn) setTimeout(function(){ speak(t); }, 500);
+    if(t && voiceAvailable()){
+      var started = false;
+      speak(t, function(){ started = true; });
+      // Se a voz não começar a falar (celular sem voz em português, por
+      // exemplo), toca o bipe para o alerta não passar em silêncio.
+      setTimeout(function(){ if(!started) beepFor(phase); }, 1500);
+      return;
+    }
+    beepFor(phase);
+  }
+  function beepFor(phase){
+    if(phase.type==='series' || phase.type==='incline'){
+      playPattern(PATTERN_SERIES);
+    } else if(phase.type==='rest'){
+      playPattern(PATTERN_REST);
+    }
   }
 
   /* =================== INIT =================== */
