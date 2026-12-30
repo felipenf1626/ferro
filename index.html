@@ -344,6 +344,15 @@
   .bulk-card .field input{background:var(--steel-2);}
   .bulk-card .btn{margin-top:4px;}
 
+  .backup-text{
+    width:100%;min-height:84px;resize:vertical;margin-bottom:8px;
+    background:var(--steel-2);border:1px solid var(--steel-3);border-radius:var(--radius-s);
+    color:var(--chalk);padding:9px 10px;font-size:12px;font-family:ui-monospace,Menlo,Consolas,monospace;
+  }
+  .backup-text:focus{outline:none;border-color:var(--effort);}
+  .native-only{display:none;}
+  html.is-native .native-only{display:block;}
+
   ::-webkit-scrollbar{width:0;}
 </style>
 </head>
@@ -377,6 +386,31 @@
 
       <h2 class="section-title">Seus grupos</h2>
       <div id="groups-list"></div>
+
+      <div class="native-only">
+        <h2 class="section-title">Alertas</h2>
+        <div class="bulk-card">
+          <p class="bulk-hint">O que fazer com a música (YouTube, Spotify…) quando a voz ou o bipe avisar.</p>
+          <div class="field-row">
+            <div class="field"><label>Música durante os alertas</label>
+              <select id="music-mode">
+                <option value="pause">Pausar e voltar depois do aviso</option>
+                <option value="duck">Só abaixar o volume</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <h2 class="section-title">Backup dos dados</h2>
+      <div class="bulk-card">
+        <p class="bulk-hint">Para levar exercícios e histórico para outro aparelho (ou do site para o app): toque em <b>Copiar backup</b>, cole o texto no outro lugar e toque em <b>Restaurar</b>.</p>
+        <textarea class="backup-text" id="backup-text" placeholder="Cole aqui um backup para restaurar"></textarea>
+        <div class="form-actions">
+          <button type="button" class="btn small" id="backup-copy">Copiar backup</button>
+          <button type="button" class="btn ghost small" id="backup-restore">Restaurar</button>
+        </div>
+      </div>
     </section>
 
     <!-- ============ TREINO ============ -->
@@ -459,13 +493,23 @@
 </div>
 
 <script>
-if('serviceWorker' in navigator && location.protocol !== 'file:'){
+if('serviceWorker' in navigator && location.protocol !== 'file:' && !window.FerroNative){
   window.addEventListener('load', function(){ navigator.serviceWorker.register('sw.js').catch(function(){}); });
 }
 </script>
 <script>
 (function(){
   "use strict";
+
+  /* =================== APP ANDROID (quando existir) =================== */
+  // Dentro do APK, o Android injeta window.FerroNative. Lá a voz, os bipes e a
+  // contagem ficam a cargo de um serviço nativo, que continua com a tela bloqueada.
+  var NATIVE = window.FerroNative || null;
+  if(NATIVE) document.documentElement.classList.add('is-native');
+  var MUSIC_KEY = 'ferro_music_mode_v1';
+  function musicMode(){
+    try{ return localStorage.getItem(MUSIC_KEY) === 'duck' ? 'duck' : 'pause'; }catch(e){ return 'pause'; }
+  }
 
   /* =================== ESTADO / PERSISTENCIA =================== */
   var LETTERS = ['A','B','C','D','E','F'];
@@ -1000,6 +1044,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
 
     sessionActive = true;
     requestWake();
+    if(NATIVE){ try{ NATIVE.requestNotifications(); }catch(e){} }
 
     var planned = queue.reduce(function(a,p){
       return a + ((p.type==='series'||p.type==='rest'||p.type==='incline') ? p.duration : 0);
@@ -1015,7 +1060,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
     buildDots();
     document.getElementById('workout-overlay').classList.add('active');
 
-    advancePhase();
+    loadPhase(0, Date.now(), 'manual');
   }
 
   function startWorkout(group){
@@ -1060,8 +1105,12 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   }
   var RING_CIRC = 2*Math.PI*108;
 
-  function loadPhase(idx){
+  // mode: 'manual' (toque do usuário: avisa e reprograma o app Android),
+  //       'auto'   (fim natural da fase anterior: aviso na tela; som só no site),
+  //       'silent' (recuperando fases que passaram com o app em segundo plano).
+  function loadPhase(idx, startAt, mode){
     if(idx < 0) idx = 0;
+    mode = mode || 'manual';
     engine.idx = idx;
     var phase = engine.queue[engine.idx];
 
@@ -1070,13 +1119,18 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
       return;
     }
 
-    engine.remaining = phase.duration;
-    engine.phaseEndAt = Date.now() + phase.duration*1000;
-    engine.lastTick = Date.now();
-    updateDots();
-    renderPhaseUI(phase);
-    updateRing();
-    alertPhase(phase);
+    var now = Date.now();
+    startAt = startAt || now;
+    engine.phaseEndAt = startAt + phase.duration*1000;
+    engine.lastTick = startAt;
+    engine.remaining = Math.max(0, Math.round((engine.phaseEndAt - now)/1000));
+    if(mode !== 'silent'){
+      updateDots();
+      renderPhaseUI(phase);
+      updateRing();
+      alertPhase(phase, mode === 'manual');
+    }
+    if(mode === 'manual') nativeSchedule();
 
     clearInterval(engine.timerHandle);
     engine.timerHandle = setInterval(tick, 250);
@@ -1084,13 +1138,13 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
 
   function advancePhase(){
     if(engine.idx+1 >= engine.queue.length) return;
-    loadPhase(engine.idx+1);
+    loadPhase(engine.idx+1, Date.now(), 'manual');
   }
 
   function previousPhase(){
     // Já está no primeiro passo (preparação) — não há como voltar mais.
     if(engine.idx <= 0) return;
-    loadPhase(engine.idx-1);
+    loadPhase(engine.idx-1, Date.now(), 'manual');
   }
 
   function renderPhaseUI(phase){
@@ -1139,26 +1193,36 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
     document.getElementById('wo-total-time').textContent = fmtTime(engine.totalSeriesTime + engine.totalRestTime);
   }
 
+  // Conta o tempo e passa de fase. Se o app ficou em segundo plano (tela
+  // bloqueada), recupera todas as fases que terminaram nesse meio-tempo, cada
+  // uma começando exatamente quando a anterior acabou.
   function tick(){
     var now = Date.now();
     if(engine.paused){ engine.lastTick = now; return; }
-    var phase = engine.queue[engine.idx];
-    // Tempo realmente gasto desde o último tick (não conta a preparação nem pausas).
-    var spent = Math.max(0, Math.min(now, engine.phaseEndAt) - engine.lastTick)/1000;
-    engine.lastTick = now;
-    if(phase.type==='series' || phase.type==='incline') engine.totalSeriesTime += spent;
-    else if(phase.type==='rest') engine.totalRestTime += spent;
-    updateTotalDisplay();
+    var guard = 0;
+    while(guard++ < 1000){
+      var phase = engine.queue[engine.idx];
+      // Tempo realmente gasto (não conta a preparação nem pausas).
+      var upTo = Math.min(now, engine.phaseEndAt);
+      var spent = Math.max(0, upTo - engine.lastTick)/1000;
+      engine.lastTick = upTo;
+      if(phase.type==='series' || phase.type==='incline') engine.totalSeriesTime += spent;
+      else if(phase.type==='rest') engine.totalRestTime += spent;
+      if(now < engine.phaseEndAt) break;
 
-    var msLeft = engine.phaseEndAt - now;
-    var secLeft = Math.max(0, Math.round(msLeft/1000));
+      var nextIdx = engine.idx + 1;
+      if(nextIdx >= engine.queue.length){ clearInterval(engine.timerHandle); return; }
+      var next = engine.queue[nextIdx];
+      var nextEnd = engine.phaseEndAt + (next.duration||0)*1000;
+      // Só a fase que está valendo agora ganha aviso; as que já passaram, não.
+      loadPhase(nextIdx, engine.phaseEndAt, (next.type==='end' || now < nextEnd) ? 'auto' : 'silent');
+      if(!sessionActive) return; // terminou o treino
+    }
+    updateTotalDisplay();
+    var secLeft = Math.max(0, Math.round((engine.phaseEndAt - now)/1000));
     if(secLeft !== engine.remaining){
       engine.remaining = secLeft;
       updateRing();
-    }
-    if(msLeft <= 0){
-      clearInterval(engine.timerHandle);
-      advancePhase();
     }
   }
 
@@ -1187,6 +1251,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
       engine.phaseEndAt = Date.now() + engine.remaining*1000;
       engine.lastTick = Date.now();
     }
+    nativeSchedule();
   });
 
   document.getElementById('wo-stop').addEventListener('click', function(){
@@ -1194,6 +1259,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
       clearInterval(engine.timerHandle);
       sessionActive = false;
       releaseWake();
+      nativeStop();
       document.getElementById('workout-overlay').classList.remove('active');
     }
   });
@@ -1202,8 +1268,10 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   });
 
   function finishWorkout(){
+    clearInterval(engine.timerHandle);
     sessionActive = false;
     releaseWake();
+    nativeStop();
     document.getElementById('wo-running').style.display = 'none';
     document.querySelector('.wo-controls').style.display = 'none';
     var fin = document.getElementById('wo-finish');
@@ -1291,6 +1359,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   }
   // Chamado no toque em "Iniciar" para liberar o áudio do navegador (sem som).
   function primeAudio(){
+    if(NATIVE) return; // no app quem toca é o Android
     [PATTERN_SERIES, PATTERN_REST].forEach(function(pt){
       var el = beepEl(pt);
       if(!el) return;
@@ -1374,6 +1443,7 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   var wakeLock = null;
   var sessionActive = false;
   function requestWake(){
+    if(NATIVE){ try{ NATIVE.keepScreenOn(true); }catch(e){} return; }
     try{
       if(!('wakeLock' in navigator)) return;
       navigator.wakeLock.request('screen').then(function(l){
@@ -1383,12 +1453,13 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
     }catch(e){}
   }
   function releaseWake(){
+    if(NATIVE){ try{ NATIVE.keepScreenOn(false); }catch(e){} return; }
     try{ if(wakeLock){ wakeLock.release(); } }catch(e){}
     wakeLock = null;
   }
   // O navegador solta o Wake Lock ao sair do app/aba; pede de novo ao voltar.
   document.addEventListener('visibilitychange', function(){
-    if(document.visibilityState === 'visible' && sessionActive && !wakeLock) requestWake();
+    if(document.visibilityState === 'visible' && sessionActive && !wakeLock && !NATIVE) requestWake();
   });
 
   /* ---- Aviso visual de início de fase ---- */
@@ -1445,7 +1516,97 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
     if(!voiceOn){ try{ window.speechSynthesis.cancel(); }catch(e){} }
     updateVoiceBtn();
     primeSpeech();
+    nativeSchedule();
     showToast(voiceOn ? 'Voz ligada' : 'Voz desligada');
+  });
+
+  /* ---- Ponte com o serviço do Android ---- */
+  function phaseLabel(p){
+    if(p.type === 'prepare') return 'Prepare-se';
+    if(p.type === 'series') return p.serieNum + 'ª série de ' + p.totalSeries + ' · ' + p.exName;
+    if(p.type === 'rest') return 'Descanso · ' + p.exName;
+    if(p.type === 'incline') return 'Etapa ' + p.stepNum + ' de ' + p.totalSteps + ' · inclinação ' + p.incline + '%';
+    return 'Treino';
+  }
+  function nativeBase(){
+    return { voice: voiceOn, audioMode: musicMode(), title: document.getElementById('wo-group-tag').textContent };
+  }
+  // Envia ao Android a linha do tempo das próximas fases (horários absolutos).
+  function nativeSchedule(){
+    if(!NATIVE || !sessionActive) return;
+    var cur = engine.queue[engine.idx];
+    if(!cur || cur.type === 'end') return;
+    var msg = nativeBase();
+    msg.current = { label: phaseLabel(cur), endAt: engine.phaseEndAt };
+    try{
+      if(engine.paused){ NATIVE.pause(JSON.stringify(msg)); return; }
+      var events = [], t = engine.phaseEndAt;
+      for(var i = engine.idx+1; i < engine.queue.length; i++){
+        var p = engine.queue[i];
+        if(p.type === 'end'){
+          events.push({ at: t, endAt: 0, label: 'Treino concluído', speech: 'Treino concluído. Muito bem!', kind: 'end' });
+          break;
+        }
+        events.push({ at: t, endAt: t + p.duration*1000, label: phaseLabel(p), speech: phaseSpeech(p), kind: p.type });
+        t += p.duration*1000;
+      }
+      msg.events = events;
+      NATIVE.schedule(JSON.stringify(msg));
+    }catch(e){}
+  }
+  function nativeSpeakNow(phase){
+    if(!NATIVE) return;
+    var msg = nativeBase();
+    msg.speech = phaseSpeech(phase); msg.kind = phase.type;
+    msg.label = phaseLabel(phase); msg.endAt = engine.phaseEndAt;
+    try{ NATIVE.speakNow(JSON.stringify(msg)); }catch(e){}
+  }
+  function nativeStop(){
+    if(!NATIVE) return;
+    try{ NATIVE.stop(); }catch(e){}
+  }
+
+  /* ---- Música durante os alertas (só no app) ---- */
+  var musicSel = document.getElementById('music-mode');
+  musicSel.value = musicMode();
+  musicSel.addEventListener('change', function(){
+    try{ localStorage.setItem(MUSIC_KEY, musicSel.value); }catch(e){}
+    nativeSchedule();
+    showToast(musicSel.value === 'duck' ? 'A música vai só abaixar' : 'A música vai pausar e voltar');
+  });
+
+  /* ---- Backup dos dados ---- */
+  var BACKUP_KEYS = [STORAGE_KEY, HISTORY_KEY, 'ferro_defaults_v1', VOICE_KEY, MUSIC_KEY, 'ferro_migr_5x30_v1'];
+  document.getElementById('backup-copy').addEventListener('click', function(){
+    var data = { app: 'ferro', v: 1, data: {} };
+    BACKUP_KEYS.forEach(function(k){
+      try{ var v = localStorage.getItem(k); if(v !== null) data.data[k] = v; }catch(e){}
+    });
+    var ta = document.getElementById('backup-text');
+    ta.value = JSON.stringify(data);
+    ta.focus(); ta.select();
+    var ok = false;
+    try{ ok = document.execCommand('copy'); }catch(e){}
+    try{ if(navigator.clipboard) navigator.clipboard.writeText(ta.value).then(function(){}, function(){}); ok = ok || !!navigator.clipboard; }catch(e){}
+    showToast(ok ? 'Backup copiado — cole no outro aparelho' : 'Selecione o texto e copie');
+  });
+  document.getElementById('backup-restore').addEventListener('click', function(){
+    var raw = document.getElementById('backup-text').value.trim();
+    var data = null;
+    try{ data = JSON.parse(raw); }catch(e){}
+    if(!data || data.app !== 'ferro' || !data.data || !data.data[STORAGE_KEY]){
+      showToast('Backup inválido. Cole o texto completo.');
+      return;
+    }
+    try{ if(!Array.isArray(JSON.parse(data.data[STORAGE_KEY]))) throw 0; }
+    catch(e){ showToast('Backup inválido. Cole o texto completo.'); return; }
+    if(!confirm('Restaurar este backup? Os exercícios e o histórico deste aparelho serão substituídos.')) return;
+    BACKUP_KEYS.forEach(function(k){
+      try{
+        if(Object.prototype.hasOwnProperty.call(data.data, k)) localStorage.setItem(k, data.data[k]);
+      }catch(e){}
+    });
+    location.reload();
   });
 
   // Alertas: voz quando ligada; senão, início de série/etapa = 2 bipes agudos e
@@ -1453,8 +1614,14 @@ if('serviceWorker' in navigator && location.protocol !== 'file:'){
   // Com a voz ligada, só a voz avisa: ela já abaixa o YouTube/Spotify enquanto
   // fala. Os bipes ficam para quando a voz está desligada (ou o celular não tem voz).
   function voiceAvailable(){ return voiceOn && ('speechSynthesis' in window); }
-  function alertPhase(phase){
+  function alertPhase(phase, manual){
     showBanner(phase);
+    if(NATIVE){
+      // No app, os inícios automáticos já foram avisados pelo serviço nativo
+      // (que funciona com a tela bloqueada). Aqui só os toques do usuário.
+      if(manual) nativeSpeakNow(phase);
+      return;
+    }
     var t = phaseSpeech(phase);
     if(t && voiceAvailable()){
       var started = false;

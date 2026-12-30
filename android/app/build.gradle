@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Número da versão: o GitHub Actions passa o número da execução.
+def buildNumber = (System.getenv('VERSION_CODE') ?: '1') as Integer
+
+android {
+    namespace 'com.felipenf.ferro'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.felipenf.ferro'
+        minSdk 26
+        targetSdk 34
+        versionCode buildNumber
+        versionName "1.0.${buildNumber}"
+    }
+
+    // A chave de assinatura NÃO fica no repositório (ele é público).
+    // O workflow cria o arquivo a partir do segredo FERRO_KEYSTORE_B64 do GitHub
+    // ou, se o segredo não existir, gera uma chave temporária.
+    signingConfigs {
+        release {
+            storeFile file(System.getenv('KEYSTORE_FILE') ?: 'release.keystore')
+            storePassword System.getenv('KEYSTORE_PASSWORD') ?: ''
+            keyAlias System.getenv('KEY_ALIAS') ?: 'ferro'
+            keyPassword System.getenv('KEYSTORE_PASSWORD') ?: ''
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// O app web (index.html e ícones da raiz do repositório) é copiado para
+// src/main/assets/www pelo workflow do GitHub antes da compilação.
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+    implementation 'androidx.core:core:1.13.1'
+}

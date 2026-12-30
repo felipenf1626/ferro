@@ -1,0 +1,102 @@
+# Compila o APK do Ferro a cada atualização e publica em "Releases".
+# Link fixo do último APK:
+#   https://github.com/felipenf1626/ferro/releases/latest/download/ferro.apk
+name: APK Android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'manifest.webmanifest'
+      - '*.png'
+      - 'android/**'
+      - '.github/workflows/apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Copiar o app web para dentro do APK
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          cp index.html manifest.webmanifest *.png android/app/src/main/assets/www/
+
+      # Chave de assinatura: vem do segredo do repositório (Settings › Secrets and
+      # variables › Actions). Sem o segredo, gera uma chave temporária — o APK
+      # instala, mas cada versão nova exige desinstalar a anterior.
+      - name: Preparar a chave de assinatura
+        env:
+          KEYSTORE_B64: ${{ secrets.FERRO_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.FERRO_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_NOTE=Assinado com a chave fixa do app: atualiza por cima da versão anterior." >> "$GITHUB_ENV"
+          else
+            PASS=$(openssl rand -hex 16)
+            echo "::add-mask::$PASS"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.keystore" -alias ferro \
+              -keyalg RSA -keysize 2048 -validity 36500 -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=Ferro, C=BR" -noprompt
+            echo "KEYSTORE_PASSWORD=$PASS" >> "$GITHUB_ENV"
+            echo "SIGNING_NOTE=Assinado com chave temporária: para atualizar, desinstale a versão anterior (faça o backup antes)." >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=ferro" >> "$GITHUB_ENV"
+
+      - name: Compilar APK
+        working-directory: android
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee ../build.log
+
+      - name: Preparar arquivo
+        run: cp android/app/build/outputs/apk/release/app-release.apk ferro.apk
+
+      - name: Publicar em Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Ferro 1.0.${{ github.run_number }}
+          body: |
+            Baixe o **ferro.apk** abaixo pelo celular Android e abra para instalar ou atualizar.
+            ${{ env.SIGNING_NOTE }}
+          files: ferro.apk
+          make_latest: true
+
+      - name: Guardar o log em caso de erro
+        if: failure()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          mkdir -p /tmp/log
+          cp build.log /tmp/log/build.log 2>/dev/null || echo "sem log de build" > /tmp/log/build.log
+          git checkout --orphan ci-log
+          git rm -rf --quiet .
+          cp /tmp/log/build.log .
+          git add build.log
+          git commit -m "Log do build ${{ github.run_number }}"
+          git push -f origin ci-log
